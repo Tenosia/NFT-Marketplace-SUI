@@ -1,101 +1,138 @@
-//Module that will assist in auctioning off NFTs.
+/// Auction Module - Manages NFT auctions with bidding functionality
+/// Supports creating auctions, placing bids, ending auctions, and claiming NFTs
 module nft_auction::auction {
 
     use sui::balance::{Self, Balance};
     use sui::coin::{Self, Coin};
     use sui::sui::SUI;
-    use nft_auction::nft::NFT; //Our module for creating NFTs.
     use sui::clock::{Self, Clock};
     use sui::event;
+    use nft_auction::nft::NFT;
 
-    //Error constants
-    const ETimeExpired: u64 = 0;
+    // ======== Error Constants ========
 
+    /// Attempted action after auction end time
+    const EAuctionExpired: u64 = 0;
+    /// Caller lacks required AuctionCap
     const ENotOwner: u64 = 1;
-
+    /// Action requires auction to be ended
     const EAuctionNotEnded: u64 = 2;
-
+    /// Only winner can claim NFT
     const ENotWinner: u64 = 3;
-
+    /// NFT has already been claimed
     const ENFTAlreadyClaimed: u64 = 4;
-
+    /// Auction duration must be > 0
     const EZeroDuration: u64 = 5;
+    /// Bid amount must be > current bid
+    const EBidTooLow: u64 = 6;
+    /// Minimum bid must be > 0
+    const EZeroMinBid: u64 = 7;
+    /// Auction has already ended
+    const EAuctionAlreadyEnded: u64 = 8;
+    /// Cannot cancel auction with existing bids
+    const EAuctionHasBids: u64 = 9;
+    /// Seller cannot bid on own auction
+    const ESellerCannotBid: u64 = 10;
 
-    const EZeroBid: u64 = 6;
+    // ======== Structs ========
 
-    //Definition of the auction struct
-    public struct Auction has key  {
+    /// Main auction object holding all auction state
+    public struct Auction has key {
         id: UID,
-        nft: Option<NFT>, // NFT being auctioned  
-        seller: address, // The person who instantiates the auction 
-        highest_bidder: address, // Address of the highest bidder
-        current_bid: u64, // Current highest bid
-        min_bid: u64, // minimum bid acceptable
-        end_time: u64, // Auction end time in milliseconds (ms), example 500000ms
-        coin_balance: Balance<SUI>, //It will assist us in transferring the payment to the seller
-        auction_ended: bool, //indicates whether the auction is still ongoing
+        /// NFT being auctioned (None after claimed)
+        nft: Option<NFT>,
+        /// Address of the auction creator/seller
+        seller: address,
+        /// Address of the current highest bidder
+        highest_bidder: address,
+        /// Current highest bid amount
+        current_bid: u64,
+        /// Minimum acceptable bid
+        min_bid: u64,
+        /// Auction end time in milliseconds
+        end_time: u64,
+        /// Balance holding the highest bid
+        coin_balance: Balance<SUI>,
+        /// Whether the auction has been finalized
+        auction_ended: bool,
     }
 
+    /// Capability object granting permission to manage an auction
     public struct AuctionCap has key, store {
         id: UID,
+        /// ID of the associated Auction
         `for`: ID
     }
 
-    //Auction Created Event
+    // ======== Events ========
+
+    /// Emitted when a new auction is created
     public struct AuctionCreated has copy, drop {
         auction_id: ID,
         nft_id: ID,
         seller: address,
-        start_price: u64,
+        min_bid: u64,
         end_time: u64,
     }
 
-    //Bid Placed Event
+    /// Emitted when a bid is placed
     public struct BidPlaced has copy, drop {
         auction_id: ID,
         bidder: address,
         amount: u64,
-    } 
+        previous_bidder: address,
+        previous_bid: u64,
+    }
 
-    //Auction Ended Event
+    /// Emitted when auction ends with a winner
     public struct AuctionEnded has copy, drop {
         auction_id: ID,
         winner: address,
         final_price: u64,
     }
 
-    //NFT Claimed Event
+    /// Emitted when winner claims NFT
     public struct NFTClaimed has copy, drop {
         auction_id: ID,
         winner: address,
+        nft_id: ID,
     }
 
-    // Auction Ended with No Bids Event
+    /// Emitted when auction ends without bids
     public struct AuctionEndedNoBids has copy, drop {
         auction_id: ID,
         seller: address,
     }
 
-    //Function for creating a new auction
-    public entry fun create_auction(nft: NFT, min_bid: u64, duration: u64, clock: &Clock, ctx: &mut TxContext) {
+    /// Emitted when auction is cancelled
+    public struct AuctionCancelled has copy, drop {
+        auction_id: ID,
+        seller: address,
+    }
 
-        // Check if min_bid is zero
-        assert!(min_bid > 0, EZeroBid);
-        // Check if duration is zero
+    // ======== Entry Functions ========
+
+    /// Create a new auction for an NFT
+    /// Returns an AuctionCap to the seller for managing the auction
+    public entry fun create_auction(
+        nft: NFT, 
+        min_bid: u64, 
+        duration: u64, 
+        clock: &Clock, 
+        ctx: &mut TxContext
+    ) {
+        assert!(min_bid > 0, EZeroMinBid);
         assert!(duration > 0, EZeroDuration);
         
-        //Add the duration to get the end time for the auction. 
-        let end_time = clock::timestamp_ms(clock) + duration;
-        //Varibale to store the transaction context
         let seller = ctx.sender();
-        //The id for the nft
+        let end_time = clock::timestamp_ms(clock) + duration;
         let nft_id = object::id(&nft);
 
         let auction = Auction {
             id: object::new(ctx),
             nft: std::option::some(nft),
             seller,
-            highest_bidder: seller,
+            highest_bidder: seller, // Initialize to seller (indicates no bids)
             current_bid: min_bid,
             min_bid,
             end_time,
@@ -103,85 +140,93 @@ module nft_auction::auction {
             auction_ended: false,
         };
 
-        let cap = AuctionCap{
+        let auction_id = object::id(&auction);
+
+        let cap = AuctionCap {
             id: object::new(ctx),
-            `for`: object::id(&auction)
+            `for`: auction_id
         };
 
-        event::emit( AuctionCreated {
-            auction_id: object::id(&auction),
+        event::emit(AuctionCreated {
+            auction_id,
             nft_id,
             seller,
-            start_price: min_bid,
+            min_bid,
             end_time,
-            
-        });       
+        });
 
-        //Share the auction object
         transfer::share_object(auction);
-        transfer::public_transfer(cap, ctx.sender());
-
+        transfer::public_transfer(cap, seller);
     }
     
-    //Function for placing a new bid
-    public entry fun place_bid(auction: &mut Auction, clock: &Clock, coin: &mut Coin<SUI>, ctx: &mut TxContext){
-        let coin_value = coin.value();
-        // Check if the bid amount is zero
-        assert!(coin_value > 0 && coin_value > auction.current_bid , EZeroBid);
-        // check the time 
-        assert!(clock::timestamp_ms(clock) < auction.end_time, ETimeExpired);
+    /// Place a bid on an active auction
+    /// Previous highest bidder is automatically refunded
+    public entry fun place_bid(
+        auction: &mut Auction, 
+        clock: &Clock, 
+        coin: &mut Coin<SUI>, 
+        ctx: &mut TxContext
+    ) {
+        // Validate auction state
+        assert!(!auction.auction_ended, EAuctionAlreadyEnded);
+        assert!(clock::timestamp_ms(clock) < auction.end_time, EAuctionExpired);
 
-        //Get the address of the bidder
         let bidder = ctx.sender();
+        let bid_amount = coin.value();
 
-        //Refund process of the previous highest bidder
-        if (auction.highest_bidder != auction.seller) {
-            transfer::public_transfer(
-                coin::split(coin, auction.current_bid, ctx),
-                auction.highest_bidder
-            );
+        // Seller cannot bid on their own auction
+        assert!(bidder != auction.seller, ESellerCannotBid);
+        
+        // Bid must be higher than current bid
+        assert!(bid_amount > auction.current_bid, EBidTooLow);
+
+        let previous_bidder = auction.highest_bidder;
+        let previous_bid = auction.current_bid;
+
+        // Refund previous highest bidder (if not the seller/initial state)
+        if (previous_bidder != auction.seller) {
+            let refund_balance = balance::withdraw_all(&mut auction.coin_balance);
+            let refund_coin = coin::from_balance(refund_balance, ctx);
+            transfer::public_transfer(refund_coin, previous_bidder);
         };
 
-        //Set the current bid and highest bidder
-        auction.current_bid = coin_value;
+        // Update auction state
+        auction.current_bid = bid_amount;
         auction.highest_bidder = bidder;
 
-        //We update the balance in the auction by calling this function
-        update_balance_with_coin(auction , coin_value, coin, ctx);
+        // Transfer bid amount to auction
+        let bid_coin = coin::split(coin, bid_amount, ctx);
+        balance::join(&mut auction.coin_balance, coin::into_balance(bid_coin));
 
         event::emit(BidPlaced {
             auction_id: object::id(auction),
             bidder,
-            amount: coin_value,
+            amount: bid_amount,
+            previous_bidder,
+            previous_bid,
         });
-
     }
 
-    //Function that will assist us with updating the coin balance of the auction struct
-    fun update_balance_with_coin(auction: &mut Auction, new_amount: u64, payment: &mut Coin<SUI>,ctx: &mut TxContext) {
-        
-        //Extract the value of the balance
-        let current_balance = &mut auction.coin_balance;
-        let current_value = balance::value(current_balance);
-        
-        // Need to add to the balance
-        let to_add = new_amount - current_value;
-        let added = coin::split(payment, to_add, ctx);
-        balance::join(current_balance, coin::into_balance(added));
-    }
-
-
-    //Function for ending the auction
-    public entry fun end_auction(cap: &AuctionCap, auction: &mut Auction, clock: &Clock, ctx: &mut TxContext) {
+    /// End the auction after the end time has passed
+    /// Only the auction owner (with AuctionCap) can call this
+    public entry fun end_auction(
+        cap: &AuctionCap, 
+        auction: &mut Auction, 
+        clock: &Clock, 
+        ctx: &mut TxContext
+    ) {
+        // Verify ownership
         assert!(object::id(auction) == cap.`for`, ENotOwner);
-        //Get the time currently
+        
+        // Verify auction can be ended
+        assert!(!auction.auction_ended, EAuctionAlreadyEnded);
         assert!(clock::timestamp_ms(clock) >= auction.end_time, EAuctionNotEnded);
-        // Mark the auction as ended
+        
         auction.auction_ended = true;
 
         // Check if there were any bids
         if (auction.highest_bidder == auction.seller) {
-            // No bids were placed, return the NFT to the seller
+            // No bids - return NFT to seller
             let nft = std::option::extract(&mut auction.nft);
             transfer::public_transfer(nft, auction.seller);
 
@@ -189,56 +234,123 @@ module nft_auction::auction {
                 auction_id: object::id(auction),
                 seller: auction.seller,
             });
-
         } else {
-            // There was a winning bid
-            let winner = auction.highest_bidder;
-            let final_price = auction.current_bid;
-
-            // Transfer funds to the seller
-            transfer::public_transfer(
-                coin::take(&mut auction.coin_balance, final_price, ctx),
-                auction.seller
+            // Has winning bid - transfer funds to seller
+            let final_price = balance::value(&auction.coin_balance);
+            let payment = coin::from_balance(
+                balance::withdraw_all(&mut auction.coin_balance), 
+                ctx
             );
+            transfer::public_transfer(payment, auction.seller);
 
             event::emit(AuctionEnded {
                 auction_id: object::id(auction),
-                winner,
+                winner: auction.highest_bidder,
                 final_price,
             });
         }
     }
-    //Function for the winner to claim their NFT
-    public fun claim_nft(auction: &mut Auction, ctx: &mut TxContext) {
-        
-        // Ensure the auction has ended
-        assert!(auction.auction_ended, EAuctionNotEnded); 
-        // Ensure the claimer is the winner
-        assert!(ctx.sender() == auction.highest_bidder, ENotWinner); 
-    
-        let winner = auction.highest_bidder;
-        
-        // Extract the NFT from the auction struct
-        let nft = std::option::extract(&mut auction.nft);
 
-        // Transfer the NFT to the winner
+    /// Winner claims their NFT after auction ends
+    public entry fun claim_nft(auction: &mut Auction, ctx: &mut TxContext) {
+        // Verify auction state
+        assert!(auction.auction_ended, EAuctionNotEnded);
+        assert!(auction.nft.is_some(), ENFTAlreadyClaimed);
+        
+        let winner = ctx.sender();
+        assert!(winner == auction.highest_bidder, ENotWinner);
+
+        let nft = std::option::extract(&mut auction.nft);
+        let nft_id = object::id(&nft);
+        
         transfer::public_transfer(nft, winner);
 
         event::emit(NFTClaimed {
             auction_id: object::id(auction),
             winner,
+            nft_id,
         });
-    } 
-    //Getter functions for testing
-    public fun current_bid(auction: &Auction): u64 {
-    auction.current_bid
     }
 
+    /// Cancel an auction before any bids are placed
+    /// Only the auction owner can cancel
+    public entry fun cancel_auction(
+        cap: AuctionCap, 
+        auction: &mut Auction, 
+        ctx: &mut TxContext
+    ) {
+        // Verify ownership
+        assert!(object::id(auction) == cap.`for`, ENotOwner);
+        
+        // Can only cancel if no bids have been placed
+        assert!(auction.highest_bidder == auction.seller, EAuctionHasBids);
+        assert!(!auction.auction_ended, EAuctionAlreadyEnded);
+
+        auction.auction_ended = true;
+
+        // Return NFT to seller
+        let nft = std::option::extract(&mut auction.nft);
+        transfer::public_transfer(nft, auction.seller);
+
+        event::emit(AuctionCancelled {
+            auction_id: object::id(auction),
+            seller: auction.seller,
+        });
+
+        // Destroy the capability
+        let AuctionCap { id, `for`: _ } = cap;
+        object::delete(id);
+    }
+
+    // ======== Getter Functions ========
+
+    /// Get current highest bid amount
+    public fun current_bid(auction: &Auction): u64 {
+        auction.current_bid
+    }
+
+    /// Get address of highest bidder
     public fun highest_bidder(auction: &Auction): address {
         auction.highest_bidder
     }
 
+    /// Check if auction has ended
     public fun auction_ended(auction: &Auction): bool {
         auction.auction_ended
+    }
+
+    /// Get seller address
+    public fun seller(auction: &Auction): address {
+        auction.seller
+    }
+
+    /// Get minimum bid amount
+    public fun min_bid(auction: &Auction): u64 {
+        auction.min_bid
+    }
+
+    /// Get auction end time
+    public fun end_time(auction: &Auction): u64 {
+        auction.end_time
+    }
+
+    /// Check if NFT is still in auction
+    public fun has_nft(auction: &Auction): bool {
+        auction.nft.is_some()
+    }
+
+    /// Get the auction balance
+    public fun balance(auction: &Auction): u64 {
+        balance::value(&auction.coin_balance)
+    }
+
+    /// Check if auction has any bids
+    public fun has_bids(auction: &Auction): bool {
+        auction.highest_bidder != auction.seller
+    }
+
+    /// Get the AuctionCap's associated auction ID
+    public fun cap_for(cap: &AuctionCap): ID {
+        cap.`for`
     }
 }

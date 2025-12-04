@@ -35,6 +35,8 @@ This smart contract package provides a complete NFT auction solution on Sui. Sel
 - Time-based auction expiration using Sui's Clock
 - Capability-based access control for auction management
 - Comprehensive event emission for off-chain tracking
+- Input validation and error handling
+- Auction cancellation support
 
 ---
 
@@ -43,8 +45,12 @@ This smart contract package provides a complete NFT auction solution on Sui. Sel
 | Feature | Description |
 |---------|-------------|
 | **NFT Minting** | Create NFTs with name, description, and image URL metadata |
+| **NFT Transfer** | Transfer NFTs between addresses |
+| **NFT Burn** | Permanently destroy NFTs |
+| **Metadata Update** | Update NFT name, description, and image URL |
 | **Auction Creation** | Start auctions with customizable minimum bid and duration |
 | **Competitive Bidding** | Place bids with automatic refund for previous highest bidder |
+| **Auction Cancellation** | Cancel auctions before any bids are placed |
 | **Secure Settlement** | Funds transferred to seller upon auction completion |
 | **NFT Return** | NFT automatically returned to seller if no bids placed |
 | **Winner Claiming** | Auction winner can claim NFT after auction ends |
@@ -64,19 +70,24 @@ The system consists of two main modules working together:
 ├─────────────────────────────┼───────────────────────────────┤
 │  - NFT struct               │  - Auction struct              │
 │  - mint()                   │  - AuctionCap struct           │
-│                             │  - create_auction()            │
-│                             │  - place_bid()                 │
-│                             │  - end_auction()               │
+│  - transfer_nft()           │  - create_auction()            │
+│  - burn()                   │  - place_bid()                 │
+│  - update_metadata()        │  - end_auction()               │
 │                             │  - claim_nft()                 │
+│                             │  - cancel_auction()            │
 └─────────────────────────────┴───────────────────────────────┘
 ```
 
-**Flow:**
+**Auction Flow:**
 1. Seller mints an NFT via `nft::mint()`
 2. Seller creates auction via `auction::create_auction()` (receives AuctionCap)
-3. Bidders place bids via `auction::place_bid()`
+3. Bidders place bids via `auction::place_bid()` (previous bidder auto-refunded)
 4. Seller ends auction via `auction::end_auction()` (requires AuctionCap)
 5. Winner claims NFT via `auction::claim_nft()`
+
+**Alternative Flows:**
+- Seller can cancel auction via `auction::cancel_auction()` (only if no bids)
+- If no bids placed, NFT returns to seller when auction ends
 
 ---
 
@@ -139,7 +150,7 @@ sui move test
 
 ### NFT Module
 
-The `nft` module handles NFT creation with customizable metadata.
+The `nft` module handles NFT creation, transfer, burning, and metadata management.
 
 #### Struct: NFT
 
@@ -157,6 +168,18 @@ public struct NFT has key, store {
 | Function | Description | Parameters |
 |----------|-------------|------------|
 | `mint` | Creates a new NFT and transfers to caller | `name`, `description`, `image_url`, `ctx` |
+| `transfer_nft` | Transfers NFT to another address | `nft`, `recipient`, `ctx` |
+| `burn` | Permanently destroys an NFT | `nft`, `ctx` |
+| `update_metadata` | Updates NFT metadata | `nft`, `new_name`, `new_description`, `new_image_url` |
+
+#### Getter Functions
+
+| Function | Returns |
+|----------|---------|
+| `name(&NFT)` | `&String` - NFT name |
+| `description(&NFT)` | `&String` - NFT description |
+| `image_url(&NFT)` | `&String` - NFT image URL |
+| `id(&NFT)` | `ID` - NFT object ID |
 
 ---
 
@@ -169,7 +192,7 @@ The `auction` module manages the complete auction lifecycle.
 ```move
 public struct Auction has key {
     id: UID,
-    nft: Option<NFT>,           // NFT being auctioned
+    nft: Option<NFT>,           // NFT being auctioned (None after claimed)
     seller: address,            // Auction creator
     highest_bidder: address,    // Current winning bidder
     current_bid: u64,           // Highest bid amount
@@ -189,16 +212,32 @@ public struct AuctionCap has key, store {
 }
 ```
 
-The `AuctionCap` is a capability object that grants the holder permission to end the auction. It is automatically transferred to the auction creator.
+The `AuctionCap` is a capability object that grants the holder permission to end or cancel the auction. It is automatically transferred to the auction creator.
 
-#### Functions
+#### Entry Functions
 
-| Function | Description | Access |
-|----------|-------------|--------|
-| `create_auction` | Start a new auction for an NFT | Public entry |
-| `place_bid` | Submit a bid on an active auction | Public entry |
-| `end_auction` | Conclude the auction (requires AuctionCap) | Public entry |
-| `claim_nft` | Winner retrieves the NFT | Public |
+| Function | Description | Access Control |
+|----------|-------------|----------------|
+| `create_auction` | Start a new auction for an NFT | Any NFT owner |
+| `place_bid` | Submit a bid on an active auction | Anyone (except seller) |
+| `end_auction` | Conclude the auction after end time | AuctionCap holder |
+| `claim_nft` | Winner retrieves the NFT | Highest bidder only |
+| `cancel_auction` | Cancel auction before any bids | AuctionCap holder |
+
+#### Getter Functions
+
+| Function | Returns |
+|----------|---------|
+| `current_bid(&Auction)` | `u64` - Current highest bid |
+| `highest_bidder(&Auction)` | `address` - Winning bidder |
+| `auction_ended(&Auction)` | `bool` - Ended status |
+| `seller(&Auction)` | `address` - Seller address |
+| `min_bid(&Auction)` | `u64` - Minimum bid |
+| `end_time(&Auction)` | `u64` - End timestamp |
+| `has_nft(&Auction)` | `bool` - NFT still present |
+| `balance(&Auction)` | `u64` - Current balance |
+| `has_bids(&Auction)` | `bool` - Has received bids |
+| `cap_for(&AuctionCap)` | `ID` - Associated auction ID |
 
 ---
 
@@ -215,7 +254,23 @@ nft::mint(
 );
 ```
 
-### 2. Creating an Auction
+### 2. Transferring an NFT
+
+```move
+nft::transfer_nft(
+    nft,            // NFT object
+    recipient,      // Recipient address
+    ctx
+);
+```
+
+### 3. Burning an NFT
+
+```move
+nft::burn(nft, ctx);
+```
+
+### 4. Creating an Auction
 
 ```move
 // Duration is in milliseconds (e.g., 3600000 = 1 hour)
@@ -229,7 +284,7 @@ auction::create_auction(
 // Caller receives an AuctionCap for managing this auction
 ```
 
-### 3. Placing a Bid
+### 5. Placing a Bid
 
 ```move
 // Bid must be greater than current_bid
@@ -242,7 +297,18 @@ auction::place_bid(
 // Previous highest bidder is automatically refunded
 ```
 
-### 4. Ending an Auction
+### 6. Cancelling an Auction (No Bids Only)
+
+```move
+auction::cancel_auction(
+    cap,            // AuctionCap (consumed)
+    &mut auction,   // Shared Auction object
+    ctx
+);
+// NFT returned to seller, AuctionCap destroyed
+```
+
+### 7. Ending an Auction
 
 ```move
 // Can only be called after end_time has passed
@@ -256,7 +322,7 @@ auction::end_auction(
 // If no bids: NFT returned to seller
 ```
 
-### 5. Claiming the NFT (Winner Only)
+### 8. Claiming the NFT (Winner Only)
 
 ```move
 auction::claim_nft(
@@ -272,33 +338,57 @@ auction::claim_nft(
 
 The contract emits events for all major actions, enabling off-chain tracking and indexing.
 
+### NFT Module Events
+
 | Event | Fields | Emitted When |
 |-------|--------|--------------|
-| `AuctionCreated` | `auction_id`, `nft_id`, `seller`, `start_price`, `end_time` | New auction is created |
-| `BidPlaced` | `auction_id`, `bidder`, `amount` | Valid bid is placed |
+| `NFTMinted` | `nft_id`, `name`, `creator` | New NFT is minted |
+| `NFTTransferred` | `nft_id`, `from`, `to` | NFT is transferred |
+| `NFTBurned` | `nft_id`, `owner` | NFT is burned |
+
+### Auction Module Events
+
+| Event | Fields | Emitted When |
+|-------|--------|--------------|
+| `AuctionCreated` | `auction_id`, `nft_id`, `seller`, `min_bid`, `end_time` | New auction is created |
+| `BidPlaced` | `auction_id`, `bidder`, `amount`, `previous_bidder`, `previous_bid` | Valid bid is placed |
 | `AuctionEnded` | `auction_id`, `winner`, `final_price` | Auction ends with winner |
 | `AuctionEndedNoBids` | `auction_id`, `seller` | Auction ends without bids |
-| `NFTClaimed` | `auction_id`, `winner` | Winner claims NFT |
+| `AuctionCancelled` | `auction_id`, `seller` | Auction is cancelled |
+| `NFTClaimed` | `auction_id`, `winner`, `nft_id` | Winner claims NFT |
 
 ---
 
 ## Error Codes
 
+### NFT Module Errors
+
 | Code | Constant | Description |
 |------|----------|-------------|
-| 0 | `ETimeExpired` | Attempted action after auction end time |
+| 0 | `EEmptyName` | NFT name cannot be empty |
+| 1 | `EEmptyDescription` | NFT description cannot be empty |
+
+### Auction Module Errors
+
+| Code | Constant | Description |
+|------|----------|-------------|
+| 0 | `EAuctionExpired` | Attempted action after auction end time |
 | 1 | `ENotOwner` | Caller lacks required AuctionCap |
 | 2 | `EAuctionNotEnded` | Action requires auction to be ended |
 | 3 | `ENotWinner` | Only winner can claim NFT |
 | 4 | `ENFTAlreadyClaimed` | NFT has already been claimed |
 | 5 | `EZeroDuration` | Auction duration must be > 0 |
-| 6 | `EZeroBid` | Bid amount must be > 0 and > current bid |
+| 6 | `EBidTooLow` | Bid must be > current bid |
+| 7 | `EZeroMinBid` | Minimum bid must be > 0 |
+| 8 | `EAuctionAlreadyEnded` | Auction has already ended |
+| 9 | `EAuctionHasBids` | Cannot cancel auction with bids |
+| 10 | `ESellerCannotBid` | Seller cannot bid on own auction |
 
 ---
 
 ## Testing
 
-The test suite covers all core functionality and edge cases.
+The test suite covers all core functionality and edge cases with 20+ test cases.
 
 ### Run All Tests
 
@@ -308,24 +398,74 @@ sui move test
 
 ### Test Coverage
 
+#### NFT Module Tests
+
 | Test | Description |
 |------|-------------|
 | `test_mint_nft` | NFT minting with correct metadata |
 | `test_transfer_nft` | NFT transfer between addresses |
-| `test_create_auction` | Auction creation and sharing |
+| `test_burn_nft` | NFT burn functionality |
+| `test_update_nft_metadata` | Metadata update functionality |
+| `test_mint_empty_name_fails` | Rejection of empty name |
+| `test_mint_empty_description_fails` | Rejection of empty description |
+
+#### Auction Creation Tests
+
+| Test | Description |
+|------|-------------|
+| `test_create_auction` | Auction creation and AuctionCap issuance |
+| `test_create_auction_zero_min_bid_fails` | Rejection of zero minimum bid |
+| `test_create_auction_zero_duration_fails` | Rejection of zero duration |
+
+#### Bidding Tests
+
+| Test | Description |
+|------|-------------|
 | `test_place_bid` | Successful bid placement |
-| `test_end_auction` | Auction completion with winner |
+| `test_multiple_bids_with_refund` | Multiple bids with auto-refund |
+| `test_bid_too_low_fails` | Rejection of bid below current |
+| `test_bid_after_expiry_fails` | Rejection of bid after end time |
+| `test_seller_cannot_bid` | Seller cannot bid on own auction |
+
+#### Auction End Tests
+
+| Test | Description |
+|------|-------------|
+| `test_end_auction_with_winner` | Auction completion with winner |
 | `test_end_auction_no_bids` | NFT return when no bids |
+| `test_end_auction_early_fails` | Rejection of early end attempt |
+
+#### NFT Claim Tests
+
+| Test | Description |
+|------|-------------|
 | `test_claim_nft` | Winner NFT claim flow |
-| `test_min_place_bid` | Rejection of bid below minimum |
-| `test_invalid_duration` | Rejection of zero duration |
-| `test_end_auction_time` | Rejection of early end attempt |
-| `test_invalid_user_claim_nft_error` | Non-winner claim rejection |
+| `test_non_winner_claim_fails` | Non-winner claim rejection |
+| `test_claim_before_end_fails` | Claim before auction ends fails |
+
+#### Cancellation Tests
+
+| Test | Description |
+|------|-------------|
+| `test_cancel_auction` | Auction cancellation without bids |
+| `test_cancel_auction_with_bids_fails` | Cannot cancel with existing bids |
+
+#### Integration Tests
+
+| Test | Description |
+|------|-------------|
+| `test_full_auction_flow` | Complete auction lifecycle test |
 
 ### Run Specific Test
 
 ```bash
 sui move test test_mint_nft
+```
+
+### Run Tests with Verbose Output
+
+```bash
+sui move test --verbose
 ```
 
 ---
@@ -393,7 +533,4 @@ Contributions are welcome! Please follow these steps:
 
 ## License
 
-This project is open source. See the [LICENSE](LICENSE) file for details.
-
----
-
+This project is licensed under the MIT License. See the [LICENSE](LICENSE) file for details.
